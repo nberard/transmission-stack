@@ -58,6 +58,12 @@ sudo ./deploy-portal.sh -r                   # le retire
 - **Partagé** : « Partager » sur un fichier ou un dossier le rend visible (lecture, téléchargement) par tous les potes.
   Rien n'est copié : le partage pointe vers le fichier de son propriétaire, et disparaît s'il le supprime. Seul celui
   qui a partagé peut arrêter (`portal-data/partages.json`).
+- **Liens publics** : « 🔗 Lien » sur un fichier ou un dossier (à soi, ou dans Partagé) donne une adresse
+  `https://<portail>/p/<jeton>` pour quelqu'un **sans compte** : une petite page avec le bouton Télécharger (et la
+  liste des fichiers pour un dossier). Valable 1, 7 ou 30 jours, ou sans limite. Les liens se retrouvent dans l'onglet
+  Partagé (nombre de téléchargements, Supprimer). Le créateur du lien et le propriétaire du fichier peuvent le
+  supprimer. Pas de conversion vidéo pour ces liens : le navigateur ne lit que ce qu'il sait lire seul (mp4, webm, mp3…),
+  le reste se télécharge (`portal-data/liens-publics.json`).
 - **Prérequis** : le Transmission du pote est déployé avec `-H` (conteneur sur le réseau `proxy`).
 - **Sécurité** : le conteneur lit `users/` en lecture seule (droit de lecture seul, système de fichiers en lecture
   seule). Les fichiers HTML, SVG… sont toujours téléchargés, jamais affichés.

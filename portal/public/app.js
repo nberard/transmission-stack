@@ -337,6 +337,7 @@ function entryRow(e, ctx) {
     actions.push(h('a', { class: 'btn secondary small', href, download: e.name, title: 'Télécharger' }, '↓'));
   }
   if (ctx.shared !== null && ctx.shared !== undefined) actions.push(shareButton(rel, ctx.shared));
+  actions.push(h('button', { class: 'btn secondary small', type: 'button', title: 'Lien de téléchargement pour quelqu\'un sans compte', onclick: () => publicLinkDialog(share, rel, e.name, e.type) }, '🔗 Lien'));
   const meta = [e.size != null ? size(e.size) : null, date(e.mtime)].filter(Boolean).join(' · ');
   return h('div', { class: 'item file-row' },
     h('span', { class: 'icon' }, e.type === 'dir' ? '📁' : ICONS[kindOf(e.name)]),
@@ -369,21 +370,97 @@ function shareButton(rel, shared) {
   return btn;
 }
 
+// ---------- public links: download without an account ----------
+const DAYS_LABEL = { 1: '1 jour', 7: '7 jours', 30: '30 jours', 0: 'sans limite' };
+const untilText = (l) => (l.expires ? `expire le ${date(l.expires)}` : 'sans date de fin');
+
+async function copyLink(url, input) {
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Lien copié');
+  } catch {
+    input?.select();
+  }
+}
+
+function publicLinkDialog(share, rel, name, type) {
+  const days = h('select', { 'aria-label': 'Durée du lien' },
+    ...[1, 7, 30, 0].map((d) => h('option', { value: d, selected: d === 7 }, DAYS_LABEL[d])));
+  const result = h('div', { class: 'modal-result' });
+  const create = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    create.disabled = true;
+    try {
+      const link = await api('POST', '/api/public-links', { path: rel, share, days: Number(days.value) });
+      const input = h('input', { value: link.url, readonly: true, 'aria-label': 'Lien public', onfocus: (e) => e.target.select() });
+      result.replaceChildren(
+        input,
+        h('p', { class: 'muted small' }, `Lien valable ${link.expires ? `jusqu'au ${date(link.expires)}` : 'sans date de fin'}. Tu le retrouves (et peux le supprimer) dans l'onglet Partagé.`),
+        h('div', { class: 'row-form' },
+          h('button', { class: 'btn primary', type: 'button', onclick: () => copyLink(link.url, input) }, 'Copier'),
+          navigator.share ? h('button', { class: 'btn secondary', type: 'button', onclick: () => navigator.share({ title: name, url: link.url }).catch(() => {}) }, 'Envoyer…') : null,
+          h('button', { class: 'btn link', type: 'button', onclick: () => dlg.close() }, 'Fermer')),
+      );
+      controls.hidden = true;
+      input.select();
+      if (state.tab === 'shared' && !location.hash.includes('/')) loadShares();
+    } catch (err) {
+      toast(err.message);
+      create.disabled = false;
+    }
+  } }, 'Créer le lien');
+  const controls = h('div', { class: 'row-form' }, days, create, h('button', { class: 'btn link', type: 'button', onclick: () => dlg.close() }, 'Annuler'));
+  const dlg = modal(
+    h('h2', {}, 'Lien public'),
+    h('p', { class: 'muted' }, `N'importe qui avec ce lien pourra télécharger « ${name} », sans compte${type === 'dir' ? ' (tout le dossier, fichier par fichier)' : ''}. Il marche jusqu'à la date choisie ou jusqu'à ce que tu le supprimes.`),
+    controls,
+    result,
+  );
+}
+
+async function publicLinksBlock() {
+  let links;
+  try {
+    ({ links } = await api('GET', '/api/public-links'));
+  } catch {
+    return null;
+  }
+  if (!links.length) return null;
+  return h('div', { class: 'card links-block' },
+    h('h2', {}, 'Mes liens publics'),
+    h('p', { class: 'muted small' }, 'Téléchargeables sans compte par quiconque a le lien.'),
+    h('div', { class: 'links-list' }, ...links.map((l) => h('div', { class: 'link-row' },
+      h('span', { class: 'name' }, `${l.type === 'dir' ? '📁' : ICONS[kindOf(l.name)]} ${l.name}`,
+        h('div', { class: 'muted small' }, [untilText(l), `${l.downloads} téléchargement${l.downloads > 1 ? 's' : ''}`, l.size != null ? size(l.size) : null].filter(Boolean).join(' · '))),
+      h('button', { class: 'btn secondary small', type: 'button', onclick: () => copyLink(l.url) }, 'Copier'),
+      h('a', { class: 'btn secondary small', href: l.url, target: '_blank', rel: 'noopener' }, 'Voir'),
+      h('button', { class: 'btn danger small', type: 'button', onclick: async () => {
+        try {
+          await api('DELETE', `/api/public-links/${l.token}`);
+          toast('Lien supprimé : il ne marche plus');
+          loadShares();
+        } catch (err) {
+          toast(err.message);
+        }
+      } }, 'Supprimer'),
+    ))),
+  );
+}
+
 // ---------- « Partagé »: what every pote shared ----------
 async function loadShares() {
   $('#shared-crumbs').hidden = true;
-  let list;
+  let list, linksBlock;
   try {
-    list = (await api('GET', '/api/shares')).shares;
+    [list, linksBlock] = await Promise.all([api('GET', '/api/shares').then((r) => r.shares), publicLinksBlock()]);
   } catch (err) {
     $('#shared-list').replaceChildren(h('p', { class: 'empty' }, err.message));
     return;
   }
   if (!list.length) {
-    $('#shared-list').replaceChildren(h('p', { class: 'empty' }, 'Rien de partagé pour l\'instant. Dans « Mes fichiers », le bouton « Partager » rend un fichier ou un dossier visible par tous les potes.'));
+    $('#shared-list').replaceChildren(linksBlock || '', h('p', { class: 'empty' }, 'Rien de partagé pour l\'instant. Dans « Mes fichiers », le bouton « Partager » rend un fichier ou un dossier visible par tous les potes, et « 🔗 Lien » donne un lien de téléchargement pour quelqu\'un sans compte.'));
     return;
   }
-  $('#shared-list').replaceChildren(...list.map((s) => {
+  $('#shared-list').replaceChildren(linksBlock || '', ...list.map((s) => {
     // A share is the root of its own tree: /shared/<id>/ for a file, #shared/<id> for a folder
     const row = entryRow(s, { share: s.id, rel: '', siblings: [] });
     const meta = row.querySelector('.name .muted');
