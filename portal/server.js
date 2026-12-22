@@ -16,6 +16,7 @@ import { providers, getProvider, cached } from './lib/providers/index.js';
 import { clearSokenAccounts, AccountError } from './lib/accounts.js';
 import { LinkStore } from './lib/links.js';
 import { ShareStore } from './lib/shares.js';
+import { PublicLinkStore } from './lib/public-links.js';
 import { probe, streamArgs, spawnStream, subtitleVtt, MediaError } from './lib/media.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -37,6 +38,9 @@ const config = {
 const verifyAccount = config.accountsToken ? clearSokenAccounts({ url: config.clearSokenUrl, token: config.accountsToken }) : null;
 const links = new LinkStore(path.join(config.dataDir, 'liens.json'));
 const shares = new ShareStore(path.join(config.dataDir, 'partages.json'));
+const publicLinks = new PublicLinkStore(path.join(config.dataDir, 'liens-publics.json'));
+// Lifetimes offered for a public link, in days (0: until deleted)
+const PUBLIC_LINK_DAYS = [1, 7, 30, 0];
 // Conversions running at once (each one is an ffmpeg process): one per pote, MAX_STREAMS for the server
 const MAX_STREAMS = Number(process.env.MAX_STREAMS || 3);
 const streams = new Set();
@@ -231,6 +235,44 @@ async function shareView(share, session) {
   }
 }
 
+// Address of the portal as the browser sees it (behind Caddy)
+function baseUrl(req) {
+  const proto = req.headers['x-forwarded-proto'] || (config.secureCookie ? 'https' : 'http');
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  return `${proto}://${host}`;
+}
+
+// Real path of a file or folder relative to its owner's Downloads (no "..", no symlink detour)
+async function cleanPath(owner, real) {
+  return path.relative(await fsp.realpath(downloadsDir(owner)), real);
+}
+
+async function publicTarget(link) {
+  const target = await resolveInside(downloadsDir(link.owner), link.path);
+  return { target, stat: await fsp.stat(target) };
+}
+
+// For the pote who made it (null when the file was deleted since)
+async function publicLinkView(link, req) {
+  try {
+    const { stat } = await publicTarget(link);
+    return {
+      token: link.token,
+      url: `${baseUrl(req)}/p/${link.token}`,
+      name: path.basename(link.path),
+      path: link.path,
+      owner: link.owner,
+      type: stat.isDirectory() ? 'dir' : 'file',
+      size: stat.isDirectory() ? null : stat.size,
+      createdAt: link.createdAt,
+      expires: link.expires,
+      downloads: link.downloads || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Torrent as shown by the portal; `path` is its location in the Files tab, when inside Downloads
 function torrentView(t, user) {
   const root = `/home/${user}/Downloads`;
@@ -264,6 +306,23 @@ async function api(req, res, url, session) {
     failures.delete(ip);
     const token = newSession(data);
     return send(res, 200, { user: data.user }, { 'Set-Cookie': cookie(token, config.sessionDays * 86400) });
+  }
+
+  // Public link page (no account): what the link gives, and the folder's content for a folder
+  const pub = /^\/api\/p\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+  if (pub && req.method === 'GET') {
+    const link = await publicLinks.get(pub[1]);
+    if (!link) throw new HttpError(404, "Ce lien n'existe pas ou a expiré");
+    let target, stat;
+    try {
+      ({ target, stat } = await publicTarget(link));
+    } catch {
+      throw new HttpError(404, "Le fichier de ce lien n'existe plus");
+    }
+    const info = { name: path.basename(link.path), by: link.by, expires: link.expires };
+    if (!stat.isDirectory()) return send(res, 200, { ...info, type: 'file', size: stat.size });
+    const rel = String(url.searchParams.get('path') || '').replace(/^\/+|\/+$/g, '');
+    return send(res, 200, { ...info, type: 'dir', path: rel, entries: await listDir(target, rel) });
   }
 
   if (!session) throw new HttpError(401, 'Connexion requise');
@@ -362,8 +421,7 @@ async function api(req, res, url, session) {
     const rel = String((await readJson(req)).path || '').replace(/^\/+|\/+$/g, '');
     if (!rel) throw new HttpError(400, 'Choisis un fichier ou un dossier');
     const real = await resolveInside(downloadsDir(tUser), rel);
-    // Store the path as it really is inside Downloads (no "..", no symlink detour)
-    const clean = path.relative(await fsp.realpath(downloadsDir(tUser)), real);
+    const clean = await cleanPath(tUser, real);
     const share = await shares.add({ owner: tUser, by: user, path: clean });
     return send(res, 200, await shareView(share, session));
   }
@@ -374,6 +432,42 @@ async function api(req, res, url, session) {
     if (!share) throw new HttpError(404, "Ce partage n'existe plus");
     if (share.by !== user && share.owner !== tUser) throw new HttpError(403, "Seul celui qui l'a partagé peut l'arrêter");
     await shares.remove(share.id);
+    return send(res, 200, { ok: true });
+  }
+
+  // ----- public links (download without an account) -----
+  if (route === 'GET /api/public-links') {
+    const mine = (await publicLinks.all()).filter((l) => l.by === user || l.owner === tUser);
+    const list = await Promise.all(mine.map((l) => publicLinkView(l, req)));
+    return send(res, 200, { links: list.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt)), days: PUBLIC_LINK_DAYS });
+  }
+
+  if (route === 'POST /api/public-links') {
+    const { path: rel = '', share = null, days = 7 } = await readJson(req);
+    if (!PUBLIC_LINK_DAYS.includes(Number(days))) throw new HttpError(400, 'Durée invalide');
+    // From my Downloads, or from a share (the link then points to the file in its owner's Downloads)
+    let owner;
+    if (share) {
+      const s = await shares.get(String(share));
+      if (!s) throw new HttpError(404, "Ce partage n'existe plus");
+      owner = s.owner;
+    } else {
+      needTransmission(session);
+      owner = tUser;
+    }
+    const real = await resolveInside(await sourceBase(session, share), String(rel).replace(/^\/+|\/+$/g, ''));
+    const clean = await cleanPath(owner, real);
+    if (!clean) throw new HttpError(400, 'Choisis un fichier ou un dossier, pas tout Downloads');
+    const link = await publicLinks.add({ owner, by: user, path: clean, days: Number(days) });
+    return send(res, 200, await publicLinkView(link, req));
+  }
+
+  const publicRoute = /^\/api\/public-links\/([A-Za-z0-9_-]{32})$/.exec(url.pathname);
+  if (publicRoute && req.method === 'DELETE') {
+    const link = await publicLinks.get(publicRoute[1]);
+    if (!link) throw new HttpError(404, "Ce lien n'existe plus");
+    if (link.by !== user && link.owner !== tUser) throw new HttpError(403, "Seul celui qui l'a créé peut le supprimer");
+    await publicLinks.remove(link.token);
     return send(res, 200, { ok: true });
   }
 
@@ -410,10 +504,8 @@ async function api(req, res, url, session) {
     const token = crypto.randomBytes(24).toString('base64url');
     const expires = Date.now() + PLAYER_LINK_HOURS * 3600e3;
     playerLinks.set(token, { file, expires });
-    const proto = req.headers['x-forwarded-proto'] || (config.secureCookie ? 'https' : 'http');
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
     return send(res, 200, {
-      url: `${proto}://${host}/v/${token}/${encodeURIComponent(path.basename(file))}`,
+      url: `${baseUrl(req)}/v/${token}/${encodeURIComponent(path.basename(file))}`,
       expires: new Date(expires).toISOString(),
     });
   }
@@ -441,7 +533,8 @@ async function api(req, res, url, session) {
   throw new HttpError(404, 'Introuvable');
 }
 
-// ---------- files: /files/<path in Downloads>, /shared/<id>/<path in the share>, /v/<token>/<name> ----------
+// ---------- files: /files/<path in Downloads>, /shared/<id>/<path in the share>, /v/<token>/<name>,
+// /p/<token>/f/<path in the linked folder> (public link; for a linked file the path is just its name) ----------
 function decodePath(p) {
   try {
     return decodeURIComponent(p);
@@ -454,7 +547,16 @@ async function serveFile(req, res, url, session) {
   let file;
   const shared = /^\/shared\/([0-9a-f]{12})(?:\/(.*))?$/.exec(url.pathname);
   const player = /^\/v\/([A-Za-z0-9_-]{32})\/[^/]*$/.exec(url.pathname);
-  if (player) {
+  const pub = /^\/p\/([A-Za-z0-9_-]{32})\/f\/(.*)$/.exec(url.pathname);
+  let publicLink = null;
+  if (pub) {
+    publicLink = await publicLinks.get(pub[1]);
+    if (!publicLink) throw new HttpError(404, "Ce lien n'existe pas ou a expiré");
+    const { target, stat } = await publicTarget(publicLink).catch(() => {
+      throw new HttpError(404, "Le fichier de ce lien n'existe plus");
+    });
+    file = stat.isDirectory() ? await resolveInside(target, decodePath(pub[2])) : target;
+  } else if (player) {
     const link = playerLinks.get(player[1]);
     if (!link || link.expires < Date.now()) throw new HttpError(404, 'Lien expiré');
     file = link.file;
@@ -488,6 +590,8 @@ async function serveFile(req, res, url, session) {
   headers['Content-Length'] = stat.size === 0 ? 0 : end - start + 1;
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === 'HEAD' || stat.size === 0) return res.end();
+  // One download = the first byte asked (players and download managers send many Range requests)
+  if (publicLink && start === 0 && url.searchParams.get('inline') !== '1') publicLinks.countDownload(publicLink);
   const stream = fs.createReadStream(file, { start, end });
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
@@ -537,6 +641,7 @@ setInterval(() => {
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/public.js': ['public.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
 };
@@ -545,10 +650,12 @@ const PAGE_HEADERS = {
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
+  'X-Robots-Tag': 'noindex, nofollow',
 };
 
 async function serveStatic(res, pathname) {
-  const entry = STATIC[pathname];
+  // Public link page: /p/<token> (the page itself checks the link through /api/p/<token>)
+  const entry = /^\/p\/[A-Za-z0-9_-]+\/?$/.test(pathname) ? ['public.html', 'text/html; charset=utf-8'] : STATIC[pathname];
   if (!entry) throw new HttpError(404, 'Introuvable');
   const body = await fsp.readFile(path.join(HERE, 'public', entry[0]));
   res.writeHead(200, { 'Content-Type': entry[1], 'Cache-Control': 'no-cache', ...PAGE_HEADERS });
@@ -569,7 +676,7 @@ const server = http.createServer(async (req, res) => {
       return await api(req, res, url, session);
     }
     const isRead = req.method === 'GET' || req.method === 'HEAD';
-    if (isRead && /^\/(files|shared|v)\//.test(url.pathname)) return await serveFile(req, res, url, session);
+    if (isRead && /^\/(files|shared|v)\/|^\/p\/[A-Za-z0-9_-]{32}\/f\//.test(url.pathname)) return await serveFile(req, res, url, session);
     if (req.method === 'GET' && url.pathname === '/stream') return await serveStream(req, res, url, session);
     if (req.method === 'GET') return await serveStatic(res, url.pathname);
     throw new HttpError(405, 'Méthode non autorisée');
